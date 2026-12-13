@@ -1,0 +1,139 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:        # manual trigger: Actions tab -> CI/CD -> Run workflow
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false  # never cancel a run that may be mid-deploy
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  # ---------------------------------------------------------------- CI: test
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      # Unit tests (tests/test_unit.py) + integration tests (tests/test_api.py).
+      # Any failure fails this job, which blocks every job below.
+      - name: Run unit and integration tests
+        run: python -m pytest -v
+
+  # ------------------------------------------------- CI: build image artifact
+  build:
+    name: Build image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image name
+        id: meta
+        run: |
+          # Registry names must be lowercase
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg APP_VERSION=${{ github.sha }} \
+            -t ${{ steps.meta.outputs.image }}:${{ github.sha }} .
+
+      # Prove the container actually boots and serves traffic before we ship it
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name smoke -p 8000:8000 \
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:8000/health; then echo; exit 0; fi
+            sleep 2
+          done
+          echo "Container never became healthy"; docker logs smoke; exit 1
+
+      # Artifact for every branch (including feature/*)
+      - name: Save image as downloadable artifact
+        run: docker save ${{ steps.meta.outputs.image }}:${{ github.sha }} | gzip > image.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-${{ github.sha }}
+          path: image.tar.gz
+          retention-days: 7
+
+      # Registry push only from main (the CD gate starts here)
+      - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          docker tag ${{ steps.meta.outputs.image }}:${{ github.sha }} ${{ steps.meta.outputs.image }}:latest
+          docker push ${{ steps.meta.outputs.image }}:${{ github.sha }}
+          docker push ${{ steps.meta.outputs.image }}:latest
+
+  # ------------------------------------------------------------- CD: deploy
+  deploy:
+    name: Deploy to Render
+    needs: build
+    # Gate: only main, only after test + build succeeded, never on PRs
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Trigger Render deploy of this exact image
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          curl -fsS -G \
+            --data-urlencode "imgURL=${{ needs.build.outputs.image }}:${{ github.sha }}" \
+            "$RENDER_DEPLOY_HOOK_URL"
+          echo
+
+      # Verification: poll /health until the NEW build (matching commit SHA)
+      # is live. An old version answering "ok" is not enough.
+      - name: Health check the live service
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          echo "Waiting for ${APP_URL}/health to report version ${GITHUB_SHA}"
+          for i in $(seq 1 40); do
+            body=$(curl -fsS --max-time 10 "${APP_URL}/health" || true)
+            echo "[$i/40] ${body:-no response}"
+            if echo "$body" | grep -q '"status":"ok"' && echo "$body" | grep -q "$GITHUB_SHA"; then
+              echo "Deployment verified: new version is live and healthy."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Deployment could not be verified within 10 minutes"
+          exit 1
