@@ -48,7 +48,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Student Locker API",
-        description="Manage school lockers and the items stored in them.",
+        description="Manage school lockers and the items stored in them. Deployed automatically via CI/CD!",
         version="1.0.0",
         lifespan=lifespan,
     )
